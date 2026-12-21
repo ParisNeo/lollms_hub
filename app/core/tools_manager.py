@@ -95,6 +95,36 @@ def tool_search_papers(args: dict):
     }
 ]
 
+def resolve_tool_path(filename: str) -> Path:
+    """Resolve a user-supplied tool filename to a path strictly inside a tool dir.
+
+    CWE-22 (path traversal) guard: rejects filenames containing path separators,
+    parent-directory references, or any value that would resolve outside the tool
+    directories. User space takes precedence over system space. Raises
+    `ToolPathError` (subclasses ValueError/FileNotFoundError semantics) so callers
+    can map to HTTP 400/404.
+    """
+    if not filename or filename != Path(filename).name:
+        raise ToolPathError("invalid")
+    resolved_user = USER_TOOLS_DIR.resolve()
+    resolved_system = SYSTEM_TOOLS_DIR.resolve()
+    for base in (resolved_user, resolved_system):
+        candidate = (base / filename).resolve()
+        # Guard against symlinks / '..': the resolved target must stay within base.
+        if candidate == base or base in candidate.parents:
+            if candidate.exists() and candidate.is_file():
+                return candidate
+    raise ToolPathError("not_found")
+
+
+class ToolPathError(ValueError):
+    """Raised when a tool filename is invalid (kind='invalid') or not found ('not_found')."""
+
+    def __init__(self, kind: str):
+        self.kind = kind
+        super().__init__(kind)
+
+
 class ToolsManager:
     @staticmethod
     def ensure_dirs():

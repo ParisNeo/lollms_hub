@@ -12,10 +12,10 @@ RUN apt-get update && apt-get install -y \
 
 RUN pip install --no-cache-dir poetry
 
-COPY pyproject.toml ./
+COPY pyproject.toml poetry.lock ./
 
 RUN poetry config virtualenvs.create false && \
-    poetry install --without dev --no-root --no-interaction --no-ansi
+    poetry install --without dev --no-root --no-interaction --no-ansi --sync
 
 # --- Runtime Stage ---
 FROM python:3.13-slim

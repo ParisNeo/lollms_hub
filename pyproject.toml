@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "lollms-hub"
-version = "10.0.0"
+version = "9.0.3"
 description = "A secure, high-performance universal AI gateway and load balancer for Ollama, vLLM, and llama.cpp."
 authors = ["ParisNeo <parisneo_ai@gmail.com>"]
 license = "Apache-2.0"

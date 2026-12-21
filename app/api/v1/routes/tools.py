@@ -11,7 +11,17 @@ from app.database.session import get_db
 from app.database.models import User
 from app.api.v1.dependencies import get_csrf_token, validate_csrf_token
 from app.api.v1.routes.admin import require_admin_user, get_template_context, templates
-from app.core.tools_manager import ToolsManager
+from app.core.tools_manager import ToolsManager, resolve_tool_path, ToolPathError
+
+
+def _resolve_tool_path(filename: str):
+    """Map resolve_tool_path's errors to HTTP responses for route handlers."""
+    try:
+        return resolve_tool_path(filename)
+    except ToolPathError as e:
+        if e.kind == "invalid":
+            raise HTTPException(status_code=400, detail="Invalid tool filename.")
+        raise HTTPException(status_code=404, detail="Tool file not found.")
 from app.core import knowledge_importer as kit
 from app.api.v1.routes.proxy import _resolve_target, _reverse_proxy
 from app.crud import server_crud
@@ -91,10 +101,8 @@ async def api_rename_tool(
 async def api_init_tool(filename: str = Form(...), admin_user: User = Depends(require_admin_user)):
     """Dynamically loads the tool library and executes its init_tool_library function."""
     import importlib.util
-    from app.core.tools_manager import USER_TOOLS_DIR, SYSTEM_TOOLS_DIR
     
-    path = USER_TOOLS_DIR / filename
-    if not path.exists(): path = SYSTEM_TOOLS_DIR / filename
+    path = _resolve_tool_path(filename)
     
     try:
         spec = importlib.util.spec_from_file_location("dynamic_tool_lib", str(path.absolute()))
@@ -224,9 +232,8 @@ async def api_test_tool(
     admin_user: User = Depends(require_admin_user)
 ):
     """Asks AI to call a tool, then EXECUTES that tool locally and returns results."""
-    from app.core.tools_manager import USER_TOOLS_DIR, SYSTEM_TOOLS_DIR, ToolsManager
-    path = USER_TOOLS_DIR / filename
-    if not path.exists(): path = SYSTEM_TOOLS_DIR / filename
+    from app.core.tools_manager import ToolsManager
+    path = _resolve_tool_path(filename)
     
     content = path.read_text(encoding="utf-8")
     tool_defs = ToolsManager.get_tool_definitions(content)
@@ -319,9 +326,7 @@ async def api_fix_tool(
     admin_user: User = Depends(require_admin_user)
 ):
     """Uses Hub Agent to fix the tool code based on error output and attached references."""
-    from app.core.tools_manager import USER_TOOLS_DIR, SYSTEM_TOOLS_DIR
-    path = USER_TOOLS_DIR / filename
-    if not path.exists(): path = SYSTEM_TOOLS_DIR / filename
+    path = _resolve_tool_path(filename)
     
     current_code = path.read_text(encoding="utf-8")
     app_settings = request.app.state.settings
