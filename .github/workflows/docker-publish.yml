@@ -1,15 +1,23 @@
 name: Publish Docker image
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - "v*"
-  pull_request:
-    branches:
-      - main
+  # Manual-only: disabled by default until Docker/registry secrets are configured.
+  # To re-enable automatic runs, restore the push/pull_request triggers below.
+  # push:
+  #   branches:
+  #     - main
+  #   tags:
+  #     - "v*"
+  # pull_request:
+  #   branches:
+  #     - main
   workflow_dispatch:
+    inputs:
+      push_image:
+        description: "Push the built image to GHCR (only when credentials are configured)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: docker-publish-${{ github.ref }}
@@ -35,7 +43,7 @@ jobs:
         uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.1
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push_image)
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
         with:
           registry: ghcr.io
@@ -58,7 +66,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push_image) }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

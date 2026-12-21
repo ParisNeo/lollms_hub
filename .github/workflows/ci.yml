@@ -1,10 +1,13 @@
 name: CI/CD Pipeline
 
 on:
-  push:
-    branches: [ main, develop ]
-  pull_request:
-    branches: [ main, develop ]
+  # Manual-only: workflows are disabled by default until CI secrets/keys are configured.
+  # To re-enable automatic runs, restore the push/pull_request triggers below.
+  # push:
+  #   branches: [ main, develop ]
+  # pull_request:
+  #   branches: [ main, develop ]
+  workflow_dispatch:
 
 jobs:
   lint:

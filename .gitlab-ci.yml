@@ -1,3 +1,12 @@
+# Pipelines are disabled by default until required secrets/keys are configured.
+# To run: set CI_ENABLE_PIPELINES="true" in CI/CD > Variables, or trigger a
+# manual pipeline (Run pipeline) in the GitLab UI.
+workflow:
+  rules:
+    - if: '$CI_ENABLE_PIPELINES == "true"'
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"'
+    - when: never
+
 stages:
   - lint
   - test
