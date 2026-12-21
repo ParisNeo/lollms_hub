@@ -37,6 +37,10 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.logging_config import setup_logging
+from app.core.templating import install_template_response_compat
+
+# Must run BEFORE any router module is imported (they instantiate Jinja2Templates).
+install_template_response_compat()
 from app.api.v1.routes.health import router as health_router
 from app.api.v1.routes.proxy import router as proxy_router
 from app.api.v1.routes.admin import router as admin_router
@@ -51,6 +55,8 @@ from app.api.v1.routes.skills import router as skills_router
 from app.api.v1.routes.personalities import router as personalities_router
 from app.api.v1.routes.tools import router as tools_router
 from app.api.v1.routes.datastores import router as datastores_router
+from app.api.v1.routes.architect import router as arch_router
+from app.api.v1.routes.evaluations import router as eval_router
 from app.database.session import AsyncSessionLocal, engine
 from app.database.base import Base
 from app.database.migrations import run_all_migrations
@@ -206,25 +212,24 @@ async def bootstrap_lollms_agent() -> None:
             {"t": "UI_CONTROLS", "c": "I can move the user to specific pages using <ui_move_to path='/admin/servers'/> or highlight elements via <ui_highlight selector='#btn-save'/>.", "i": 30}
         ]
         
+        # Single query instead of one SELECT per seed (was an 11-query N+1 on every boot).
+        existing_titles_result = await db.execute(
+            select(MemoryEntry.title).filter(MemoryEntry.user_identifier == "system")
+        )
+        existing_titles = set(existing_titles_result.scalars().all())
+
         for seed in rom_seeds:
-            # Check for existence specifically for the 'system' identifier across ANY agent_name
-            # This ensures global visibility in the new relaxed query logic.
-            exists = await db.execute(
-                select(MemoryEntry).filter_by(
-                    title=seed["t"], 
-                    user_identifier="system"
-                )
-            )
-            if not exists.scalars().first():
-                db.add(MemoryEntry(
-                    user_identifier="system",
-                    agent_name="lollms", # Primary owner
-                    category="rom_core" if seed["i"] > 50 else "rom_deep",
-                    is_immutable=True,
-                    title=seed["t"],
-                    content=seed["c"],
-                    importance=seed["i"]
-                ))
+            if seed["t"] in existing_titles:
+                continue
+            db.add(MemoryEntry(
+                user_identifier="system",
+                agent_name="lollms",  # Primary owner
+                category="rom_core" if seed["i"] > 50 else "rom_deep",
+                is_immutable=True,
+                title=seed["t"],
+                content=seed["c"],
+                importance=seed["i"]
+            ))
         await db.commit()
 
 async def create_initial_admin_user() -> None:
@@ -452,35 +457,32 @@ app.include_router(health_router, prefix="/api/v1", tags=["Health"])
 
 # Global Route Registration (Required for reliability)
 # CRITICAL: Register specific internal APIs BEFORE greedy catch-all proxy routes.
-app.include_router(admin_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
-app.include_router(playground_chat_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
-app.include_router(playground_embedding_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
+# NOTE: each router is included exactly once per prefix — duplicate includes
+# (previously architect was registered 3x and 7 routers twice) doubled route
+# registration cost and produced duplicate routes in the routing table.
+
+# --- Internal API (prefix /api/v1) ---
 app.include_router(skills_router, prefix="/api/v1", tags=["Internal API"], include_in_schema=False)
 app.include_router(personalities_router, prefix="/api/v1", tags=["Internal API"], include_in_schema=False)
 app.include_router(tools_router, prefix="/api/v1", tags=["Internal API"], include_in_schema=False)
+
+# --- Admin UI (prefix /admin) ---
+app.include_router(admin_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
+app.include_router(playground_chat_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
+app.include_router(playground_embedding_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
 app.include_router(importer_router, prefix="/admin/api/importer", tags=["Importer API"], include_in_schema=False)
 app.include_router(conception_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
 app.include_router(node_builder_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
 app.include_router(datastores_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
-from app.api.v1.routes.architect import router as arch_router
 app.include_router(arch_router, prefix="/admin", tags=["Architect"], include_in_schema=False)
-
-# Protocol Routes
-app.include_router(openai_router, prefix="/v1", tags=["OpenAI Protocol"])
-app.include_router(proxy_router, prefix="/api", tags=["Ollama Protocol"])
-
-# Secondary UI router inclusions
 app.include_router(skills_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
 app.include_router(personalities_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
 app.include_router(tools_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
-app.include_router(importer_router, prefix="/admin/api/importer", tags=["Importer API"], include_in_schema=False)
-app.include_router(conception_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
-app.include_router(node_builder_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
-app.include_router(datastores_router, prefix="/admin", tags=["Admin UI"], include_in_schema=False)
-from app.api.v1.routes.architect import router as arch_router
-app.include_router(arch_router, prefix="/admin", tags=["Architect"], include_in_schema=False)
-from app.api.v1.routes.evaluations import router as eval_router
 app.include_router(eval_router, prefix="/admin", tags=["Evaluations"], include_in_schema=False)
+
+# --- Protocol Routes ---
+app.include_router(openai_router, prefix="/v1", tags=["OpenAI Protocol"])
+app.include_router(proxy_router, prefix="/api", tags=["Ollama Protocol"])
 
 @app.get("/", include_in_schema=False, summary="Root")
 def read_root():

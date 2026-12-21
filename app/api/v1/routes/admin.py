@@ -43,7 +43,26 @@ from ascii_colors import trace_exception
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+from jinja2 import FileSystemBytecodeCache
+
+# Enable a disk bytecode cache so large admin templates are compiled once.
+# The cache directory MUST exist: Jinja2's FileSystemBytecodeCache does not
+# create it and would raise FileNotFoundError at template load time.
 templates = Jinja2Templates(directory="app/templates")
+try:
+    _cache_dir = Path(__file__).resolve().parents[3] / ".jinja2_cache"
+    _cache_dir.mkdir(parents=True, exist_ok=True)
+    templates.env.bytecode_cache = FileSystemBytecodeCache(directory=str(_cache_dir))
+    # Only auto-reload templates when the app runs in debug mode.
+    try:
+        from app.core.config import settings as _bootstrap_settings
+        templates.env.auto_reload = str(getattr(_bootstrap_settings, "LOG_LEVEL", "")).lower() == "debug"
+    except Exception:
+        pass
+except Exception as _cache_err:  # pragma: no cover - cache is a best-effort optimization
+    templates.env.bytecode_cache = None
+    logger.debug(f"Jinja2 bytecode cache unavailable: {_cache_err}")
 
 # --- Constants for Logo Upload ---
 MAX_LOGO_SIZE_MB = 2
@@ -125,11 +144,21 @@ def is_path_within_directory(target_path: Path, allowed_dir: Path) -> bool:
 
 
 # --- Sync helper for system info (to be run in threadpool) ---
-def get_system_info():
-    """Returns a dictionary with system usage information."""
+# Prime psutil's non-blocking CPU sampler once at import. With interval=None,
+# cpu_percent() returns the utilization since the *previous* call without
+# sleeping; the old code called cpu_percent(interval=0.1), which blocked for a
+# fixed 100 ms on every /admin/system-info poll (the dashboard polls this
+# repeatedly).
+try:
     psutil.cpu_percent(interval=None)
-    cpu_percent = psutil.cpu_percent(interval=0.1)
-    
+except Exception:  # pragma: no cover
+    pass
+
+
+def get_system_info():
+    """Returns a dictionary with system usage information (non-blocking)."""
+    cpu_percent = psutil.cpu_percent(interval=None)
+
     memory = psutil.virtual_memory()
     try:
         disk = shutil.disk_usage('/')
@@ -529,19 +558,24 @@ async def get_system_and_ollama_info(
     
     recent_events = event_manager.recent_completions
     session_co2 = 0
-    potential_co2_waste = 0 # What if user always used the largest model?
+    potential_co2_waste = 0  # What if user always used the largest model?
+
+    # Bulk-load metadata once instead of one SELECT per recent event (N+1).
+    metadata_by_name = await model_metadata_crud.get_metadata_map(
+        db, [r.get('model', 'unknown') for r in recent_events]
+    )
 
     for r in recent_events:
         tokens = r.get('tokens', 0)
         m_name = r.get('model', 'unknown')
-        
+
         # Determine weight (Heuristic based on metadata priority)
-        meta = await model_metadata_crud.get_metadata_by_model_name(db, m_name)
+        meta = metadata_by_name.get(m_name)
         priority = meta.priority if meta else 10
-        
+
         multiplier = 0.5 if priority < 5 else (1.2 if priority < 15 else 3.0)
         session_co2 += (tokens / 1000.0) * multiplier
-        
+
         # Optimization Gain: Assume largest model is 3.0g/1k
         potential_co2_waste += (tokens / 1000.0) * 3.0
 
@@ -629,23 +663,41 @@ async def admin_stats(
         sort_order = "desc"
         
     context = get_template_context(request)
-    key_usage_stats = await log_crud.get_usage_statistics(db, sort_by=sort_by, sort_order=sort_order)
-    daily_stats = await log_crud.get_daily_usage_stats(db, days=30)
-    hourly_stats = await log_crud.get_hourly_usage_stats(db)
-    server_stats = await log_crud.get_server_load_stats(db)
-    model_stats = await log_crud.get_model_usage_stats(db)
-    
+
+    # Run the independent aggregate queries concurrently. Each task gets its own
+    # AsyncSession (an AsyncSession is not safe for concurrent use), which turns
+    # 6 sequential round-trips into one parallel wait.
+    from app.database.session import AsyncSessionLocal
+
+    async def _q(coro_factory):
+        async with AsyncSessionLocal() as s_db:
+            return await coro_factory(s_db)
+
+    (
+        key_usage_stats,
+        daily_stats,
+        hourly_stats,
+        server_stats,
+        model_stats,
+        total_carbon,
+    ) = await asyncio.gather(
+        _q(lambda s_db: log_crud.get_usage_statistics(s_db, sort_by=sort_by, sort_order=sort_order)),
+        _q(lambda s_db: log_crud.get_daily_usage_stats(s_db, days=30)),
+        _q(lambda s_db: log_crud.get_hourly_usage_stats(s_db)),
+        _q(lambda s_db: log_crud.get_server_load_stats(s_db)),
+        _q(lambda s_db: log_crud.get_model_usage_stats(s_db)),
+        _q(lambda s_db: log_crud.get_total_carbon_footprint(s_db)),
+    )
+
     # Calculate token totals for summary
     total_prompt_tokens = sum(row.total_prompt_tokens for row in key_usage_stats if hasattr(row, 'total_prompt_tokens'))
     total_completion_tokens = sum(row.total_completion_tokens for row in key_usage_stats if hasattr(row, 'total_completion_tokens'))
     total_tokens = sum(row.total_tokens for row in key_usage_stats if hasattr(row, 'total_tokens'))
-    
+
     # Prepare token data by model
     model_prompt_tokens = [row.total_prompt_tokens for row in model_stats]
     model_completion_tokens = [row.total_completion_tokens for row in model_stats]
     model_total_tokens = [row.total_tokens for row in model_stats]
-    
-    total_carbon = await log_crud.get_total_carbon_footprint(db)
     
     context.update({
         "key_usage_stats": key_usage_stats,

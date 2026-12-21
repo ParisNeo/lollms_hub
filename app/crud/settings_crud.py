@@ -5,6 +5,23 @@ from sqlalchemy.future import select
 from app.database.models import AppSettings
 from app.schema.settings import AppSettingsModel
 
+
+def _invalidate_settings_cache() -> None:
+    """Best-effort cache bust for the process-wide settings cache.
+
+    Delegates to ``dependencies.invalidate_settings_cache`` which bumps the
+    generation counter shared by every app instance. The import is deferred to
+    avoid a circular import at module load.
+    """
+    try:
+        from app.api.v1.dependencies import invalidate_settings_cache
+
+        invalidate_settings_cache()
+    except Exception:
+        # Startup/CLI contexts may not have the dependencies module loaded.
+        pass
+
+
 async def get_app_settings(db: AsyncSession) -> AppSettings | None:
     """Retrieves the application settings from the database."""
     result = await db.execute(select(AppSettings).filter(AppSettings.id == 1))
@@ -19,9 +36,10 @@ async def update_app_settings(db: AsyncSession, settings_data: AppSettingsModel)
 
     # Update fields from the Pydantic model
     db_settings.settings_data = json.loads(settings_data.model_dump_json())
-    
+
     await db.commit()
     await db.refresh(db_settings)
+    _invalidate_settings_cache()
     return db_settings
 
 async def create_initial_settings(db: AsyncSession) -> AppSettings:

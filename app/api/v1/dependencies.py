@@ -16,31 +16,60 @@ from app.database.models import APIKey
 logger = logging.getLogger(__name__)
 api_key_header = APIKeyHeader(name="Authorization", auto_error=False)
 
+# Settings are cached in app.state for this many seconds. Writes through
+# settings_crud.update_app_settings invalidate the cache immediately.
+SETTINGS_CACHE_TTL = 5.0
+_settings_generation = 0
+
+
+def invalidate_settings_cache(app=None) -> None:
+    """Force the next get_settings() call to re-read the database.
+
+    Bumps a process-wide generation counter so every app instance's cache
+    (main port + OpenAI port) is invalidated at once.
+    """
+    global _settings_generation
+    _settings_generation += 1
+    if app is not None and hasattr(app, "state"):
+        app.state.settings_cached_at = 0.0
+
+
 # --- NEW: Dependency to get DB-loaded settings ---
 async def get_settings(request: Request) -> AppSettingsModel:
+    """Authoritative settings provider with a short-lived cache.
+
+    The previous implementation hit the database and re-validated the whole
+    settings blob on *every* ``/admin`` request. Settings only change through
+    ``settings_crud.update_app_settings`` (which invalidates this cache), so a
+    brief TTL cache is safe and removes a DB round-trip from every admin page.
     """
-    Authoritative settings provider. 
-    Always prioritize the database values for critical orchestration fields 
-    to prevent desync between workers.
-    """
-    # Check memory first
-    settings_in_state = getattr(request.app.state, 'settings', None)
-    
-    # If state is missing OR if we are in a POST/Admin context, force a DB check
-    # to ensure the "Master Agent" selection is fresh.
-    if not settings_in_state or request.url.path.startswith("/admin"):
-        from app.database.session import AsyncSessionLocal
-        from app.crud import settings_crud
-        async with AsyncSessionLocal() as db:
-            db_settings_obj = await settings_crud.get_app_settings(db)
-            if db_settings_obj:
-                settings_data = db_settings_obj.settings_data
-                # Ensure the Pydantic model is fresh
-                new_settings = AppSettingsModel.model_validate(settings_data)
-                request.app.state.settings = new_settings
-                return new_settings
-                
-    return settings_in_state
+    state = request.app.state
+    cached = getattr(state, "settings", None)
+    fresh_at = getattr(state, "settings_cached_at", 0.0)
+    cached_gen = getattr(state, "settings_cached_generation", -1)
+
+    if (
+        cached is not None
+        and cached_gen == _settings_generation
+        and (time.monotonic() - fresh_at) < SETTINGS_CACHE_TTL
+    ):
+        return cached
+
+    from app.database.session import AsyncSessionLocal
+    from app.crud import settings_crud
+
+    async with AsyncSessionLocal() as db:
+        db_settings_obj = await settings_crud.get_app_settings(db)
+
+    if db_settings_obj:
+        new_settings = AppSettingsModel.model_validate(db_settings_obj.settings_data)
+        state.settings = new_settings
+        state.settings_cached_at = time.monotonic()
+        state.settings_cached_generation = _settings_generation
+        return new_settings
+
+    # Fallback: DB row missing — keep whatever is in state (or None).
+    return cached
 
 # --- CSRF Token Generation and Validation ---
 async def get_csrf_token(request: Request) -> str:

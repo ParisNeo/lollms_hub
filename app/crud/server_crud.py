@@ -98,6 +98,14 @@ async def get_servers(db: AsyncSession, skip: int = 0, limit: Optional[int] = No
     return result.scalars().all()
 
 
+async def get_active_servers(db: AsyncSession) -> list[OllamaServer]:
+    """Fetch only active servers (filtered in SQL, not in Python)."""
+    result = await db.execute(
+        select(OllamaServer).filter(OllamaServer.is_active == True)  # noqa: E712
+    )
+    return result.scalars().all()
+
+
 async def create_server(db: AsyncSession, server: ServerCreate) -> OllamaServer:
     """Creates a new server. Multiple servers with same URL are allowed (e.g. different account keys)."""
     
@@ -529,9 +537,10 @@ async def get_servers_with_model(db: AsyncSession, model_name: str) -> list[Olla
             return []
         
     model_name = re.sub(r'[^\w\.\-:@]', '', str(model_name))[:256]
+    norm_req = model_name.replace(':latest', '')
+    req_base = model_name.split(':')[0]
 
-    servers = await get_servers(db)
-    active_servers = [s for s in servers if s.is_active]
+    active_servers = await get_active_servers(db)
 
     servers_with_model = []
     for server in active_servers:
@@ -564,16 +573,15 @@ async def get_servers_with_model(db: AsyncSession, model_name: str) -> list[Olla
                     if not isinstance(available_model_name, str): continue
                         
                     is_ollama = server.server_type in ('ollama', 'cloud')
-                    
+
                     # Normalize names for comparison (remove :latest)
                     norm_avail = available_model_name.replace(':latest', '')
-                    norm_req = model_name.replace(':latest', '')
 
                     is_match = (
                         available_model_name == model_name or
                         norm_avail == norm_req or
                         # Deep fuzzy match for Ollama tag variations
-                        available_model_name.split(':')[0] == model_name.split(':')[0] or
+                        available_model_name.split(':')[0] == req_base or
                         available_model_name == f"{model_name}:latest" or
                         model_name == f"{available_model_name}:latest" or
                         (is_ollama and available_model_name.startswith(f"{model_name}:")) or

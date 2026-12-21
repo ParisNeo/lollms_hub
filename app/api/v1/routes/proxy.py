@@ -38,6 +38,9 @@ import random
 _server_health_cache: Dict[int, Dict[str, Any]] = {}
 _health_cache_ttl_seconds = 5
 
+# Decrypted backend API keys, memoized by (server_id, ciphertext).
+_decrypted_key_cache: Dict[Tuple[Optional[int], str], str] = {}
+
 # Penalization storage: server_id -> timestamp until penalty ends
 _server_penalties: Dict[int, float] = {}
 
@@ -159,12 +162,35 @@ def _apply_server_penalty(server_id: int, server_name: str, duration: int, reaso
     )
 
 
+def _get_decrypted_api_key(server: OllamaServer) -> Optional[str]:
+    """Return the decrypted API key for a server, memoized per (id, ciphertext).
+
+    `decrypt_data` is symmetric-key crypto; running it on every single proxied
+    request is wasted CPU. The cache key includes the ciphertext so a rotated
+    key is picked up immediately.
+    """
+    ciphertext = server.encrypted_api_key
+    if not ciphertext:
+        return None
+    cache_key = (getattr(server, "id", None), ciphertext)
+    cached = _decrypted_key_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        api_key = decrypt_data(ciphertext)
+    except Exception:
+        return None
+    if api_key:
+        _decrypted_key_cache[cache_key] = api_key
+    return api_key
+
+
 def _is_server_healthy_cached(server_id: int) -> bool:
     """Check if server is healthy based on cached status."""
     import time
     cache_entry = _server_health_cache.get(server_id)
     if cache_entry:
-        if time.time() - cache_entry["timestamp"] < _health_cache_ttl_seconds:
+        if time.monotonic() - cache_entry["timestamp"] < _health_cache_ttl_seconds:
             return cache_entry["healthy"]
     return True
 
@@ -173,7 +199,7 @@ def _update_health_cache(server_id: int, healthy: bool):
     """Update the health cache for a server."""
     import time
     _server_health_cache[server_id] = {
-        "timestamp": time.time(),
+        "timestamp": time.monotonic(),
         "healthy": healthy
     }
 
@@ -227,8 +253,7 @@ async def _extract_image_descriptions(request: Request, db: AsyncSession, vision
     return image_descriptions
 
 async def get_active_servers(db: AsyncSession = Depends(get_db)) -> List[OllamaServer]:
-    servers = await server_crud.get_servers(db)
-    active_servers = [s for s in servers if s.is_active]
+    active_servers = await server_crud.get_active_servers(db)
     if not active_servers:
         logger.error("No active Ollama backend servers are configured in the database.")
         raise HTTPException(
@@ -288,7 +313,7 @@ async def _send_backend_request(
         request_headers['content-length'] = str(len(body_bytes))
     
     if server.encrypted_api_key:
-        api_key = decrypt_data(server.encrypted_api_key)
+        api_key = _get_decrypted_api_key(server)
         if api_key:
             request_headers["authorization"] = f"Bearer {api_key}"
 
@@ -303,8 +328,11 @@ async def _send_backend_request(
     load_key = f"server_load:{server.id}"
     try:
         if redis_client:
-            await redis_client.incr(load_key)
-            await redis_client.expire(load_key, 300) # Safety expire if worker crashes
+            # Single round-trip pipeline instead of incr()+expire() (2 RTTs per request).
+            async with redis_client.pipeline(transaction=False) as pipe:
+                pipe.incr(load_key)
+                pipe.expire(load_key, 300)  # Safety expire if worker crashes
+                await pipe.execute()
 
         if request_id:
             event_manager.emit(ProxyEvent(

@@ -1,7 +1,7 @@
 from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import update
-from typing import List, Optional
+from typing import Dict, List, Optional
 import re
 from app.database.models import ModelMetadata
 
@@ -76,6 +76,21 @@ async def get_or_create_metadata(db: AsyncSession, model_name: str, suggested_ct
         await db.commit()
         await db.refresh(metadata)
     return metadata
+
+async def get_metadata_map(db: AsyncSession, model_names: List[str]) -> Dict[str, ModelMetadata]:
+    """Bulk-load metadata for a set of model names in a single query.
+
+    Avoids the N+1 pattern of calling ``get_metadata_by_model_name`` once per
+    model in a hot loop (e.g. the dashboard's recent-completions summary).
+    """
+    unique_names = {n for n in model_names if n}
+    if not unique_names:
+        return {}
+    result = await db.execute(
+        select(ModelMetadata).filter(ModelMetadata.model_name.in_(unique_names))
+    )
+    return {row.model_name: row for row in result.scalars().all()}
+
 
 async def get_all_metadata(db: AsyncSession) -> List[ModelMetadata]:
     """Gets all model metadata records, sorted by priority then name."""
