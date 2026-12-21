@@ -67,21 +67,26 @@ async def validate_csrf_token_header(request: Request, x_csrf_token: str = Heade
 async def login_rate_limiter(request: Request):
     redis_client: redis.Redis = request.app.state.redis
     if not redis_client:
-        return True 
+        return True
 
     client_ip = request.client.host
     key = f"login_fail:{client_ip}"
-    
+
+    # Only the Redis I/O is guarded: a raised HTTPException must propagate so the
+    # rate limit is actually enforced (previously it was swallowed by the broad
+    # `except Exception`, silently disabling brute-force protection).
     try:
         current_fails = await redis_client.get(key)
-        if current_fails and int(current_fails) >= 5:
-            ttl = await redis_client.ttl(key)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Too many failed login attempts. Try again in {ttl} seconds."
-            )
+        ttl = await redis_client.ttl(key) if current_fails else 0
     except Exception as e:
         logger.error(f"Could not connect to Redis for login rate limiting: {e}")
+        return True
+
+    if current_fails and int(current_fails) >= 5:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many failed login attempts. Try again in {ttl} seconds."
+        )
     return True
 
 # --- IP Filtering Dependency ---
@@ -121,8 +126,9 @@ async def get_valid_api_key(
         raw_token = auth_header.strip().strip('"').strip("'")
     
     target_key = settings.SECRET_KEY.strip().strip('"').strip("'")
-    
-    if raw_token == target_key:
+
+    # Constant-time comparison prevents timing-based recovery of the internal key.
+    if hmac.compare_digest(raw_token, target_key):
         # Return a synthetic system key object
         # REPAIR MISSION: Try to associate with the actual session user if available
         # to ensure side-panel memories save to the admin profile.
@@ -233,15 +239,17 @@ async def rate_limiter(
         current_requests = await redis_client.incr(key)
         if current_requests == 1:
             await redis_client.expire(key, window)
-
-        if current_requests > limit:
-            logger.warning(f"Rate limit exceeded for API key prefix: {api_key.key_prefix}")
-            ttl = await redis_client.ttl(key)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Rate limit exceeded. Try again in {ttl} seconds.",
-                headers={"Retry-After": str(ttl)}
-            )
+        ttl = await redis_client.ttl(key) if current_requests > limit else 0
     except Exception as e:
         logger.error(f"Could not connect to Redis for rate limiting: {e}")
+        return True
+
+    # Enforced outside the try/except so the 429 is never swallowed.
+    if current_requests > limit:
+        logger.warning(f"Rate limit exceeded for API key prefix: {api_key.key_prefix}")
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Rate limit exceeded. Try again in {ttl} seconds.",
+            headers={"Retry-After": str(ttl)}
+        )
     return True

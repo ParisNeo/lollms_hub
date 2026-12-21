@@ -73,29 +73,38 @@ async def api_rename_tool(
     admin_user: User = Depends(require_admin_user)
 ):
     """Renames a tool library file on disk."""
-    import os
     from app.core.tools_manager import USER_TOOLS_DIR, SYSTEM_TOOLS_DIR
-    
-    safe_old = re.sub(r'[^\w\-\.]', '', old_filename)
+
+    # CSRF protection: this is a state-changing form endpoint (matches sibling routes).
+    token = request.headers.get("X-CSRF-Token")
+    stored = await get_csrf_token(request)
+    if not token or not stored or not secrets.compare_digest(token, stored):
+        raise HTTPException(status_code=403, detail="CSRF token mismatch")
+
+    # Resolve the source through the shared path-traversal guard (CWE-22).
+    old_path = _resolve_tool_path(old_filename)
+
     safe_new = re.sub(r'[^\w\-\.]', '', new_filename)
-    if not safe_new.endswith(".py"): safe_new += ".py"
+    if not safe_new.endswith(".py"):
+        safe_new += ".py"
+    # Reject empty / dot-only names that would resolve to an illegal target.
+    if not safe_new.strip(".") or safe_new.startswith("."):
+        raise HTTPException(status_code=400, detail="Invalid target filename.")
 
-    # Check User dir first, then System dir
-    old_path = USER_TOOLS_DIR / safe_old
-    if not old_path.exists():
-        old_path = SYSTEM_TOOLS_DIR / safe_old
+    # Never allow a rename to shadow a built-in tool (mirrors save_tool's guard).
+    if (SYSTEM_TOOLS_DIR / safe_new).exists():
+        raise HTTPException(
+            status_code=400, detail=f"Cannot shadow built-in tool '{safe_new}'."
+        )
 
-    new_path = USER_TOOLS_DIR / safe_new # Always rename into USER space
-
-    if not old_path.exists():
-        raise HTTPException(status_code=404, detail="Original file not found")
+    new_path = USER_TOOLS_DIR / safe_new  # Always rename into USER space
 
     try:
-        os.rename(str(old_path.absolute()), str(new_path.absolute()))
+        old_path.replace(new_path)
         return {"success": True, "new_filename": safe_new}
     except Exception as e:
         logger.error(f"Rename failed: {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
+        raise HTTPException(status_code=500, detail="Rename failed.")
 
 @router.post("/api/tools/init", name="api_init_tool")
 async def api_init_tool(filename: str = Form(...), admin_user: User = Depends(require_admin_user)):
@@ -146,15 +155,14 @@ def execute_tool_universally(code: str, fn_name: str, args: Any, user: User, lib
     handler = logging.StreamHandler(log_capture)
     handler.setFormatter(logging.Formatter('[LOG] %(message)s'))
     root_logger = logging.getLogger()
-    root_logger.addHandler(handler)
-    
-    execution_logs = ""
+
     result = None
 
     with tempfile.NamedTemporaryFile(suffix=".py", delete=False, mode='w', encoding='utf-8') as f:
         f.write(code)
         temp_path = f.name
 
+    root_logger.addHandler(handler)
     try:
         spec = importlib.util.spec_from_file_location("lollms_portable_tool", temp_path)
         module = importlib.util.module_from_spec(spec)
@@ -162,7 +170,8 @@ def execute_tool_universally(code: str, fn_name: str, args: Any, user: User, lib
         
         func = getattr(module, fn_name, None)
         if not func:
-            return f"Error: {fn_name} not found."
+            # Return the (result, logs) contract every caller expects.
+            return f"Error: {fn_name} not found.", ""
 
         # Prepare settings: Combine User-Global settings with Node-Instance settings
         combined_settings = {}
@@ -196,14 +205,13 @@ def execute_tool_universally(code: str, fn_name: str, args: Any, user: User, lib
             print(f"CRASH IN TOOL: {str(e)}")
             trace_exception(e)
             result = {"error": str(e), "type": "runtime_exception"}
-        
-        # Cleanup logging
-        root_logger.removeHandler(handler)
+
         execution_logs = log_capture.getvalue()
-        
         return result, execution_logs
 
     finally:
+        # Always detach the handler and delete the temp file, even on import/syntax errors.
+        root_logger.removeHandler(handler)
         if os.path.exists(temp_path): os.remove(temp_path)
 
 async def _execute_tool_call_local(code: str, call: dict, user: User, library_name: str, node_settings: dict = None) -> Any:
@@ -233,6 +241,13 @@ async def api_test_tool(
 ):
     """Asks AI to call a tool, then EXECUTES that tool locally and returns results."""
     from app.core.tools_manager import ToolsManager
+
+    # CSRF protection: this endpoint executes arbitrary tool code on behalf of the caller.
+    token = request.headers.get("X-CSRF-Token")
+    stored = await get_csrf_token(request)
+    if not token or not stored or not secrets.compare_digest(token, stored):
+        raise HTTPException(status_code=403, detail="CSRF token mismatch")
+
     path = _resolve_tool_path(filename)
     
     content = path.read_text(encoding="utf-8")
