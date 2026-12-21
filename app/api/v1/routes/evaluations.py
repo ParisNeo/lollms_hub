@@ -19,6 +19,7 @@ from app.core.config import settings as bootstrap_settings
 from app.api.v1.dependencies import validate_csrf_token, get_csrf_token
 from app.api.v1.routes.proxy import _resolve_target, _reverse_proxy
 from app.crud import server_crud
+from app.core.security import render_safe_markdown
 from app.core.events import event_manager, ProxyEvent
 from ascii_colors import trace_exception
 
@@ -701,28 +702,26 @@ async def admin_export_run_pdf(
     res = await db.execute(stmt)
     latest_analysis = res.scalars().first()
     if latest_analysis:
-        import markdown
-        md = markdown.Markdown(extensions=['fenced_code', 'tables'])
-        context["ai_analysis_html"] = md.convert(latest_analysis.content)
+        # Sanitize rendered Markdown (allowlist) before it reaches the `| safe` template sink.
+        context["ai_analysis_html"] = render_safe_markdown(
+            latest_analysis.content, extensions=['fenced_code', 'tables']
+        )
     
     # 2. Add PDF-specific flags and format choice
     context["is_pdf"] = True
     context["report_format"] = format # 'full' or 'summary'
     
-    # 3. Pre-parse Markdown content for results (PDF engine needs pre-rendered HTML)
-    import markdown
-    # We use a comprehensive set of extensions for scientific/technical rendering
-    md = markdown.Markdown(extensions=['fenced_code', 'tables', 'admonition', 'nl2br'])
-    
-    # Process results to provide HTML versions of model answers and reasoning for the template
+    # 3. Pre-parse Markdown content for results (PDF engine needs pre-rendered HTML).
+    # Every conversion is passed through the allowlist sanitizer to block
+    # javascript:/file:/vbscript: URI scheme injection from untrusted content.
     if "run" in context and context["run"].results:
         for model_results in context["run"].results.values():
             for result in model_results:
                 # Render the model's actual answer
-                result["model_answer_html"] = md.convert(result.get("model_answer", ""))
+                result["model_answer_html"] = render_safe_markdown(result.get("model_answer", ""))
                 # Render the judge's reasoning if it exists
                 if result.get("reasoning"):
-                    result["reasoning_html"] = md.convert(result["reasoning"])
+                    result["reasoning_html"] = render_safe_markdown(result["reasoning"])
 
     # 4. Manually render template to string
     template = templates.get_template("admin/evaluation_report.html")

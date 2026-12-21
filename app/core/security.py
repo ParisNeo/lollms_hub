@@ -1,4 +1,6 @@
 import secrets
+from typing import List, Optional
+
 from passlib.context import CryptContext
 
 # Hashing context for user passwords
@@ -39,3 +41,54 @@ def generate_secure_api_key() -> (str, str, str):
     prefix = f"op_{secrets.token_urlsafe(8)}"
     secret = secrets.token_urlsafe(32)
     return f"{prefix}_{secret}", prefix, secret
+
+
+# --- Safe HTML / Markdown Rendering ---
+# Allowlist of HTML tags/attributes that are safe to render in reports/PDFs.
+# The URI allowlist (http, https, mailto) is the root-cause defense against
+# javascript:/file:/vbscript: scheme injection through rendered Markdown links.
+ALLOWED_HTML_TAGS = frozenset({
+    "a", "abbr", "b", "blockquote", "br", "code", "dd", "del", "div",
+    "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img",
+    "ins", "li", "ol", "p", "pre", "s", "span", "strong", "sub", "sup",
+    "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+})
+ALLOWED_HTML_ATTRIBUTES = {
+    "a": ["href", "title", "rel", "target"],
+    "img": ["src", "alt", "title"],
+    "th": ["align"],
+    "td": ["align"],
+    "code": ["class"],
+    "pre": ["class"],
+}
+ALLOWED_URI_SCHEMES = frozenset({"http", "https", "mailto"})
+
+
+def sanitize_html(html: str) -> str:
+    """Sanitize untrusted HTML with a strict allowlist.
+
+    Strips dangerous markup and drops any URI scheme not in ALLOWED_URI_SCHEMES
+    (e.g. javascript:, file:, vbscript:), preventing scheme-based HTML injection.
+    """
+    import bleach
+
+    return bleach.clean(
+        html or "",
+        tags=ALLOWED_HTML_TAGS,
+        attributes=ALLOWED_HTML_ATTRIBUTES,
+        protocols=ALLOWED_URI_SCHEMES,
+        strip=True,
+    )
+
+
+def render_safe_markdown(text: str, extensions: Optional[List[str]] = None) -> str:
+    """Render Markdown to HTML and sanitize the output with a strict allowlist.
+
+    Always sanitize after conversion so that autolinks or raw HTML injected via
+    markdown (e.g. <javascript://...>, <file://...>) cannot survive into the
+    rendered HTML/PDF/template output.
+    """
+    import markdown
+
+    md = markdown.Markdown(extensions=extensions or ["fenced_code", "tables", "admonition", "nl2br"])
+    return sanitize_html(md.convert(text or ""))
