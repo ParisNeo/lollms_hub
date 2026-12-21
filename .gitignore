@@ -111,6 +111,8 @@ app/static/uploads/
 
 # Lollms vscoder files
 .lollms
+.lollms-code
+.lollms_code
 *.db
 *.log
 *.log.*

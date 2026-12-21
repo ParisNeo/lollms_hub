@@ -32,10 +32,14 @@ async def api_get_tools(admin_user=Depends(require_admin_user)):
     return ToolsManager.get_all_tools()
 
 @router.post("/api/tools", name="api_save_tool", dependencies=[Depends(validate_csrf_token)])
-async def api_save_tool(filename: str = Form(...), content: str = Form(...)):
-    # FIX: Normalize line endings to prevent \r\n doubling and strip trailing bloat
+async def api_save_tool(filename: str = Form(...), content: str = Form(...), admin_user: User = Depends(require_admin_user)):
+    # Normalize line endings to prevent \r\n doubling and strip trailing bloat
     clean_content = content.replace('\r\n', '\n').strip() + '\n'
-    saved = ToolsManager.save_tool(filename, clean_content)
+    try:
+        saved = ToolsManager.save_tool(filename, clean_content)
+    except ValueError as e:
+        # Reject attempts to shadow a built-in/system tool or otherwise unsafe names.
+        raise HTTPException(status_code=400, detail=str(e))
     # Return metadata so the UI can update the title immediately
     meta = ToolsManager.parse_metadata(clean_content)
     return {"success": True, "filename": saved, "meta": meta}

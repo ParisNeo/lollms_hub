@@ -216,6 +216,11 @@ class ToolsManager:
         safe_filename = re.sub(r'[^\w\-\.]', '', filename)
         if not safe_filename.endswith(".py"):
             safe_filename += ".py"
+        # Security: a user tool must never shadow a built-in/system tool, otherwise
+        # a user-supplied file (e.g. web_search.py) would take precedence at init/load
+        # time and execute arbitrary code in place of the trusted built-in.
+        if (SYSTEM_TOOLS_DIR / safe_filename).exists():
+            raise ValueError(f"Cannot overwrite built-in tool '{safe_filename}'.")
         (USER_TOOLS_DIR / safe_filename).write_text(content, encoding="utf-8")
         return safe_filename
 

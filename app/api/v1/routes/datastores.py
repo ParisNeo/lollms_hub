@@ -64,7 +64,8 @@ async def admin_add_datastore(
     chunking_strategy: str = Form("recursive"),
     chunk_size: int = Form(512),
     chunk_overlap: int = Form(50),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    admin_user: User = Depends(require_admin_user)
 ):
     DATASTORES_DIR.mkdir(parents=True, exist_ok=True)
     
@@ -167,7 +168,7 @@ async def admin_add_datastore(
     return RedirectResponse(url=request.url_for("admin_datastores"), status_code=303)
 
 @router.post("/datastores/{ds_id}/delete", name="admin_delete_datastore", dependencies=[Depends(validate_csrf_token)])
-async def admin_delete_datastore(ds_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+async def admin_delete_datastore(ds_id: int, request: Request, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     ds = await db.get(DataStore, ds_id)
     if ds:
         try:
@@ -653,7 +654,7 @@ async def admin_build_datastore_graph(
     return RedirectResponse(url=request.url_for("admin_manage_datastore", ds_id=ds.id), status_code=303)
 
 @router.get("/datastores/{ds_id}/map_data", name="admin_get_datastore_map")
-async def admin_get_datastore_map(ds_id: int, force: str = "0", db: AsyncSession = Depends(get_db)):
+async def admin_get_datastore_map(ds_id: int, force: str = "0", db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     ds = await db.get(DataStore, ds_id)
     if not ds: raise HTTPException(status_code=404)
     
@@ -741,7 +742,7 @@ async def admin_get_datastore_map(ds_id: int, force: str = "0", db: AsyncSession
     return {"points": data}
 
 @router.get("/datastores/{ds_id}/graph_data", name="admin_get_datastore_graph")
-async def admin_get_datastore_graph(ds_id: int, db: AsyncSession = Depends(get_db)):
+async def admin_get_datastore_graph(ds_id: int, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     ds = await db.get(DataStore, ds_id)
     if not ds: raise HTTPException(status_code=404)
     
@@ -768,7 +769,7 @@ async def admin_get_datastore_graph(ds_id: int, db: AsyncSession = Depends(get_d
     return data
 
 @router.post("/datastores/{ds_id}/delete_doc", name="admin_delete_datastore_doc", dependencies=[Depends(validate_csrf_token)])
-async def admin_delete_datastore_doc(ds_id: int, request: Request, file_path: str = Form(...), db: AsyncSession = Depends(get_db)):
+async def admin_delete_datastore_doc(ds_id: int, request: Request, file_path: str = Form(...), db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     ds = await db.get(DataStore, ds_id)
     if not ds: raise HTTPException(status_code=404)
 

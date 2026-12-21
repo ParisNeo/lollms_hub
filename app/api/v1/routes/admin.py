@@ -2185,7 +2185,8 @@ async def admin_agents_page(request: Request, db: AsyncSession = Depends(get_db)
 async def admin_add_agent(
     request: Request, db: AsyncSession = Depends(get_db), 
     name: str = Form(...), base_model: str = Form(...), 
-    system_prompt: str = Form(...), mcp_servers_json: str = Form("[]")
+    system_prompt: str = Form(...), mcp_servers_json: str = Form("[]"),
+    admin_user: User = Depends(require_admin_user)
 ):
     from app.database.models import VirtualAgent
     import json
@@ -2220,7 +2221,7 @@ async def admin_add_agent(
     return RedirectResponse(url=request.url_for("admin_agents"), status_code=303)
 
 @router.post("/agents/{agent_id}/delete", name="admin_delete_agent", dependencies=[Depends(validate_csrf_token)])
-async def admin_delete_agent(agent_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+async def admin_delete_agent(agent_id: int, request: Request, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     from app.database.models import VirtualAgent
     agent = await db.get(VirtualAgent, agent_id)
     if agent:
@@ -2246,7 +2247,8 @@ async def admin_edit_agent_form(agent_id: int, request: Request, db: AsyncSessio
 async def admin_edit_agent_post(
     agent_id: int, request: Request, db: AsyncSession = Depends(get_db), 
     name: str = Form(...), base_model: str = Form(...), 
-    system_prompt: str = Form(...), mcp_servers_json: str = Form("[]")
+    system_prompt: str = Form(...), mcp_servers_json: str = Form("[]"),
+    admin_user: User = Depends(require_admin_user)
 ):
     from app.database.models import VirtualAgent
     import json
@@ -2372,7 +2374,8 @@ async def admin_chains_page(request: Request, db: AsyncSession = Depends(get_db)
 @router.post("/chains/add", name="admin_add_chain", dependencies=[Depends(validate_csrf_token)])
 async def admin_add_chain(
     request: Request, db: AsyncSession = Depends(get_db), 
-    name: str = Form(...), steps: List[str] = Form(...)
+    name: str = Form(...), steps: List[str] = Form(...),
+    admin_user: User = Depends(require_admin_user)
 ):
     from app.database.models import ChainOrchestrator
     new_chain = ChainOrchestrator(name=name, steps=steps)
@@ -3852,7 +3855,8 @@ async def admin_add_bot(
     request: Request, db: AsyncSession = Depends(get_db), 
     name: str = Form(...), platform: str = Form(...), 
     token: str = Form(...), target_workflow: str = Form(...),
-    app_token: Optional[str] = Form(None), phone_id: Optional[str] = Form(None)
+    app_token: Optional[str] = Form(None), phone_id: Optional[str] = Form(None),
+    admin_user: User = Depends(require_admin_user)
 ):
     extra = {}
     if app_token: extra["app_token"] = encrypt_data(app_token)
@@ -3871,7 +3875,7 @@ async def admin_add_bot(
     return RedirectResponse(url=request.url_for("admin_bots"), status_code=303)
 
 @router.post("/bots/{bot_id}/toggle", name="admin_toggle_bot", dependencies=[Depends(validate_csrf_token)])
-async def admin_toggle_bot(bot_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+async def admin_toggle_bot(bot_id: int, request: Request, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     bot = await db.get(BotConfig, bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot configuration not found")
