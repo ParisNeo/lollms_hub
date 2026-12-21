@@ -92,6 +92,20 @@ async def validate_csrf_token_header(request: Request, x_csrf_token: str = Heade
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="CSRF token mismatch")
     return True
 
+
+async def require_csrf_header(request: Request) -> bool:
+    """Validate the X-CSRF-Token header for state-changing AJAX endpoints.
+
+    Returns 403 when the header is missing or does not match the session token.
+    A per-session token is always provisioned by ``get_template_context`` and
+    forwarded automatically by the global fetch wrapper in ``base.html``.
+    """
+    header_token = request.headers.get("X-CSRF-Token")
+    stored_token = await get_csrf_token(request)
+    if not header_token or not stored_token or not secrets.compare_digest(header_token, stored_token):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="CSRF token mismatch")
+    return True
+
 # --- Login Rate Limiting Dependency ---
 async def login_rate_limiter(request: Request):
     redis_client: redis.Redis = request.app.state.redis

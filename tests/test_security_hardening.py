@@ -145,6 +145,49 @@ def test_execute_tool_universally_returns_tuple_when_function_missing():
     assert isinstance(logs, str)
 
 
+def test_secret_key_is_not_the_public_legacy_default():
+    """A default install must never sign sessions/encrypt keys with the public key."""
+    from app.core.config import settings
+
+    legacy = "dd2a57833f4a2115b02644c3c332822d5b6e405d542a2258c422fb39a8e97b10"
+    assert settings.SECRET_KEY != legacy
+    assert len(settings.SECRET_KEY) >= 32
+
+
+def test_secret_key_file_is_persisted_and_reused():
+    """The generated secret is persisted so sessions survive restarts."""
+    from pathlib import Path
+
+    from app.core.config import _SECRET_KEY_FILE, settings
+
+    path = Path(_SECRET_KEY_FILE)
+    assert path.is_file()
+    assert path.read_text(encoding="utf-8").strip() == settings.SECRET_KEY
+
+
+def test_legacy_secret_cannot_forge_admin_session():
+    """A cookie signed with the old public secret must not be accepted."""
+    import base64
+    import json
+
+    import itsdangerous
+
+    from app.core.config import settings
+
+    legacy = "dd2a57833f4a2115b02644c3c332822d5b6e405d542a2258c422fb39a8e97b10"
+    payload = base64.b64encode(json.dumps({"user_id": 1}).encode())
+
+    # Signed with the legacy key: must not verify with the active secret.
+    forged = itsdangerous.TimestampSigner(legacy).sign(payload)
+    signer = itsdangerous.TimestampSigner(settings.SECRET_KEY)
+    try:
+        signer.unsign(forged)
+        verified = True
+    except itsdangerous.BadSignature:
+        verified = False
+    assert verified is False
+
+
 def test_execute_tool_universally_does_not_leak_logging_handlers():
     from app.api.v1.routes.tools import execute_tool_universally
 

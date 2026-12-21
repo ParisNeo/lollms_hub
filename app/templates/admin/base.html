@@ -3,7 +3,28 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <title>{% block title %}LoLLMs Hub Admin{% endblock %}</title>
+    <script>
+        // Attach the CSRF token to all same-origin state-changing fetch requests.
+        (function () {
+            var meta = document.querySelector('meta[name="csrf-token"]');
+            var token = meta && meta.getAttribute('content');
+            if (!token || !window.fetch || window.fetch.__csrfWrapped) return;
+            var originalFetch = window.fetch.bind(window);
+            window.fetch = function (input, init) {
+                init = init || {};
+                var method = (init.method || (typeof input === 'object' && input.method) || 'GET').toUpperCase();
+                if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+                    var headers = new Headers(init.headers || (typeof input === 'object' ? input.headers : undefined));
+                    if (!headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', token);
+                    init.headers = headers;
+                }
+                return originalFetch(input, init);
+            };
+            window.fetch.__csrfWrapped = true;
+        })();
+    </script>
     <link rel="icon" href="{{ url_for('static', path='favicon.svg') }}" type="image/svg+xml">
     <link rel="shortcut icon" href="{{ url_for('static', path='favicon.svg') }}" type="image/svg+xml">
     <!-- Redirect standard favicon request to our SVG -->

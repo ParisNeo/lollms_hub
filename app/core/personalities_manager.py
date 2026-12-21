@@ -42,6 +42,9 @@ class PersonalityManager:
         PersonalityManager.ensure_dirs()
         safe_filename = re.sub(r'[^\w\-\.]', '', filename)
         if not safe_filename.endswith(".md"): safe_filename += ".md"
+        # Prevent a user personality from shadowing a built-in one.
+        if (SYSTEM_PERSONALITIES_DIR / safe_filename).exists():
+            raise ValueError(f"Cannot overwrite built-in personality '{safe_filename}'.")
         (USER_PERSONALITIES_DIR / safe_filename).write_text(content, encoding="utf-8")
         return safe_filename
 
@@ -56,10 +59,19 @@ class PersonalityManager:
 
     @staticmethod
     def export_personality_zip(filename: str) -> bytes:
-        # Resolve path
-        file_path = (USER_PERSONALITIES_DIR / filename) if (USER_PERSONALITIES_DIR / filename).exists() else (SYSTEM_PERSONALITIES_DIR / filename)
-        if not file_path.exists(): raise FileNotFoundError("Personality not found.")
-            
+        # Sanitize + resolve within the personalities dirs (CWE-22 guard: the
+        # route passes the raw path parameter straight through).
+        safe_filename = re.sub(r'[^\w\-\.]', '', filename)
+        file_path = None
+        if safe_filename:
+            for base in (USER_PERSONALITIES_DIR, SYSTEM_PERSONALITIES_DIR):
+                candidate = (base / safe_filename).resolve()
+                if base.resolve() in candidate.parents and candidate.is_file():
+                    file_path = candidate
+                    break
+        if file_path is None:
+            raise FileNotFoundError("Personality not found.")
+
         content = file_path.read_text(encoding="utf-8")
         meta = SkillsManager.parse_frontmatter(content)
         folder_name = meta.get("name", file_path.stem)

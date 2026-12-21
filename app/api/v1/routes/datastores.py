@@ -433,10 +433,23 @@ async def admin_upload_datastore(
         if allowed_exts and ext not in allowed_exts:
             continue
 
-        # SECURITY: Sanitize the relative path to prevent traversal
-        # We strip leading slashes and '..' sequences
-        clean_rel_path = re.sub(r'\.\.[\\/]', '', file.filename.lstrip('/\\'))
-        temp_path = staging_dir / clean_rel_path
+        # SECURITY: Build a safe relative path from the untrusted filename.
+        # The previous regex (`re.sub(r'\\.\\.[\\\\/]', '', ...)`) was bypassable
+        # with payloads such as "....//" (becomes "../" after substitution) and
+        # with Windows drive-absolute paths ("C:/x"), both of which escape the
+        # staging directory.
+        raw_name = file.filename.replace("\\", "/")
+        safe_parts = [
+            part for part in raw_name.split("/")
+            if part and part not in (".", "..") and ":" not in part
+        ]
+        if not safe_parts:
+            continue
+        temp_path = (staging_dir / Path(*safe_parts)).resolve()
+        if staging_dir.resolve() not in temp_path.parents:
+            logger.warning(f"Rejected suspicious upload path: {file.filename!r}")
+            continue
+
 
         # Create subdirectories if they exist in the upload
         temp_path.parent.mkdir(parents=True, exist_ok=True)
@@ -509,18 +522,44 @@ async def admin_add_folder_datastore(
     ds = await db.get(DataStore, ds_id)
     if not ds: raise HTTPException(status_code=404)
     
-    p = Path(folder_path)
+    p = Path(folder_path).expanduser()
     if not p.exists() or not p.is_dir():
         flash(request, "Folder does not exist or is not a directory.", "error")
+        return RedirectResponse(url=request.url_for("admin_manage_datastore", ds_id=ds.id), status_code=303)
+
+    # Restrict ingestion to the configured models root or the user's home
+    # directory to limit the blast radius of an arbitrary folder path.
+    resolved = p.resolve()
+    app_settings = getattr(request.app.state, "settings", None)
+    allowed_roots = []
+    if app_settings is not None and getattr(app_settings, "default_models_path", None):
+        models_root = Path(app_settings.default_models_path).expanduser()
+        if not models_root.is_absolute():
+            models_root = Path.cwd() / models_root
+        allowed_roots.append(models_root.resolve())
+    try:
+        allowed_roots.append(Path.home().resolve())
+    except Exception:
+        pass
+    if not any(root == resolved or root in resolved.parents for root in allowed_roots):
+        flash(request, "Folder is outside the allowed ingestion roots.", "error")
         return RedirectResponse(url=request.url_for("admin_manage_datastore", ds_id=ds.id), status_code=303)
 
     ext_list = [e.strip().lower() for e in extensions.split(",") if e.strip()]
     
     async def _folder_task():
+        # Never ingest obvious secrets / credential files even if an admin
+        # points a datastore at a directory that happens to contain them.
+        _SENSITIVE_FILE_NAMES = {".secret_key", ".env", ".env.local"}
+        _SENSITIVE_EXTS = (".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3")
+
         files_to_process = []
         for root, _, files in os.walk(folder_path):
             for f in files:
-                if any(f.lower().endswith(ext) for ext in ext_list):
+                lower = f.lower()
+                if lower in _SENSITIVE_FILE_NAMES or lower.endswith(_SENSITIVE_EXTS):
+                    continue
+                if any(lower.endswith(ext) for ext in ext_list):
                     files_to_process.append(os.path.join(root, f))
         
         # We need a fresh DB session for the background task to avoid Connection leaks

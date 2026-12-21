@@ -47,27 +47,43 @@ def _get_auth_headers(server: OllamaServer) -> Dict[str, str]:
     return headers
 
 
+# Hostnames that are never valid inference backends (cloud metadata services,
+# which are the classic SSRF escalation target).
+_BLOCKED_HOSTNAMES = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "169.254.169.254",
+}
+
+
 def _is_safe_url(url: str) -> bool:
+    """Validate a backend URL.
+
+    Local/private hosts are intentionally allowed (the Hub proxies to local
+    Ollama/vLLM servers). We block only: non-http(s) schemes, missing host,
+    and link-local / cloud-metadata targets (SSRF escalation).
     """
-    Validates the backend URL. Now specifically tuned for local servers
-    and the new Ollama Cloud (ollama.com/api).
-    """
+    import ipaddress
+
     try:
-        url_str = str(url).lower()
-        parsed = urlparse(url_str)
-        
-        if parsed.scheme not in ('http', 'https'):
+        parsed = urlparse(str(url).strip())
+        if parsed.scheme not in ("http", "https"):
             return False
-            
-        if not parsed.netloc:
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
             return False
-            
-        # Explicitly allow standard cloud providers
-        if any(domain in parsed.netloc for domain in ["ollama.com", "novita.ai"]):
-            return True
-            
+        if host in _BLOCKED_HOSTNAMES:
+            logger.warning(f"Blocked metadata/SSRF host: {host}")
+            return False
+        # Link-local ranges (169.254.0.0/16, fe80::/10) are metadata territory.
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_link_local or ip.is_unspecified:
+                logger.warning(f"Blocked link-local/unspecified host: {host}")
+                return False
+        except ValueError:
+            pass  # hostname, not an IP literal — allowed
         return True
-        
     except Exception as e:
         logger.warning(f"URL validation check failed for {url}: {e}")
         return False

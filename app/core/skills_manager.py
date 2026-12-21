@@ -263,7 +263,11 @@ class SkillsManager:
         safe_filename = re.sub(r'[^\w\-\.]', '', filename)
         if not safe_filename.endswith(".md"):
             safe_filename += ".md"
-            
+        # A user skill must never shadow a built-in/system skill (it would be
+        # loaded in place of the trusted built-in, e.g. in prompt injection).
+        if (SYSTEM_SKILLS_DIR / safe_filename).exists():
+            raise ValueError(f"Cannot overwrite built-in skill '{safe_filename}'.")
+
         file_path = USER_SKILLS_DIR / safe_filename
         file_path.write_text(content, encoding="utf-8")
         return safe_filename
@@ -281,10 +285,21 @@ class SkillsManager:
     @staticmethod
     def export_skill_zip(filename: str) -> bytes:
         safe_filename = re.sub(r'[^\w\-\.]', '', filename)
-        file_path = SKILLS_DIR / safe_filename
-        if not file_path.exists():
+        if not safe_filename:
             raise FileNotFoundError("Skill not found.")
-            
+        # Look in user space first, then system space. Each candidate is
+        # resolved and must stay within its own directory (CWE-22 guard).
+        file_path = None
+        for base in (USER_SKILLS_DIR, SYSTEM_SKILLS_DIR):
+            candidate = base / safe_filename
+            resolved_base = base.resolve()
+            resolved_candidate = candidate.resolve()
+            if resolved_base in resolved_candidate.parents and resolved_candidate.is_file():
+                file_path = resolved_candidate
+                break
+        if file_path is None:
+            raise FileNotFoundError("Skill not found.")
+
         content = file_path.read_text(encoding="utf-8")
         meta = SkillsManager.parse_frontmatter(content)
         folder_name = meta.get("name", safe_filename.replace('.md', ''))
@@ -318,15 +333,24 @@ class SkillsManager:
             return SkillsManager.save_skill(safe_filename, content)
     @staticmethod
     def save_skill_folder(name: str, md_content: str, assets: Dict[str, bytes]):
-        path = SYSTEM_SKILLS_DIR / name
+        # Sanitize the folder name: it becomes a directory under SYSTEM_SKILLS_DIR.
+        safe_name = re.sub(r'[^\w\-]', '', name)
+        if not safe_name:
+            raise ValueError("Invalid skill folder name.")
+        path = (SYSTEM_SKILLS_DIR / safe_name).resolve()
+        if SYSTEM_SKILLS_DIR.resolve() not in path.parents:
+            raise ValueError("Invalid skill folder path.")
         path.mkdir(exist_ok=True)
         (path / "SKILL.md").write_text(md_content, encoding="utf-8")
-        
-        # Save assets (icons, scripts)
+
+        # Save assets (icons, scripts) — only basenames, never a path.
         assets_dir = path / "assets"
         assets_dir.mkdir(exist_ok=True)
         for fname, data in assets.items():
-            (assets_dir / fname).write_bytes(data)
+            safe_asset = Path(fname).name
+            if not safe_asset or safe_asset in (".", ".."):
+                continue
+            (assets_dir / safe_asset).write_bytes(data)
 
     @staticmethod
     async def search_skills(query: str, limit: int = 3, vectorizer=None) -> List[Dict[str, Any]]:

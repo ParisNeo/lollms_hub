@@ -35,7 +35,14 @@ from app.database.models import ManagedInstance
 from app.schema.user import UserCreate
 from app.schema.server import ServerCreate, ServerUpdate
 from app.schema.settings import AppSettingsModel
-from app.api.v1.dependencies import get_settings, get_csrf_token, validate_csrf_token, validate_csrf_token_header, login_rate_limiter
+from app.api.v1.dependencies import (
+    get_settings,
+    get_csrf_token,
+    validate_csrf_token,
+    validate_csrf_token_header,
+    require_csrf_header,
+    login_rate_limiter,
+)
 
 from app.database.models import BotConfig, UsageLog
 from app.core.encryption import encrypt_data
@@ -267,11 +274,19 @@ async def calculate_system_health(db: AsyncSession, server_health: List[Dict]):
 
 # --- Helper to add common context to all templates ---
 def get_template_context(request: Request) -> dict:
+    # Ensure every admin page has a CSRF token (used by forms and the global
+    # fetch wrapper in base.html for AJAX POST/PUT/DELETE calls).
+    csrf_token = request.session.get("csrf_token")
+    if not csrf_token:
+        csrf_token = secrets.token_hex(32)
+        request.session["csrf_token"] = csrf_token
+
     return {
         "request": request,
         "is_redis_connected": request.app.state.redis is not None,
         "bootstrap_settings": settings,
-        "settings": getattr(request.app.state, 'settings', settings) # Pass DB-loaded settings to templates
+        "settings": getattr(request.app.state, 'settings', settings),  # Pass DB-loaded settings to templates
+        "csrf_token": csrf_token,
     }
 
 def flash(request: Request, message: str, category: str = "info", trace: str = None):
@@ -1351,7 +1366,7 @@ async def admin_refresh_model_context(
 # Global registry for cancellable background tasks
 active_background_tasks = set()
 
-@router.post("/system/stop-task/{task_id}", name="admin_stop_background_task")
+@router.post("/system/stop-task/{task_id}", name="admin_stop_background_task", dependencies=[Depends(require_csrf_header)])
 async def stop_background_task(task_id: str, admin_user: User = Depends(require_admin_user)):
     if task_id in active_background_tasks:
         active_background_tasks.remove(task_id)
@@ -1359,7 +1374,7 @@ async def stop_background_task(task_id: str, admin_user: User = Depends(require_
         return {"success": True}
     return {"success": False, "error": "Task not found or already finished."}
 
-@router.post("/models-manager/ai-configure", name="admin_ai_configure_models")
+@router.post("/models-manager/ai-configure", name="admin_ai_configure_models", dependencies=[Depends(require_csrf_header)])
 async def admin_ai_configure_models(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -3019,12 +3034,19 @@ async def get_raw_logs(admin_user: User = Depends(require_admin_user), lines: in
     log_file = Path("lollms_hub.log")
     if not log_file.exists():
         return {"logs": "Log file not found."}
-    
+
+    # Clamp the requested line count to avoid unbounded reads/DoS.
+    lines = max(1, min(int(lines), 5000))
     try:
-        # Use tail-like logic for performance
-        with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.readlines()
-            return {"logs": "".join(content[-lines:])}
+        # Tail-like read: only the last `lines` lines are loaded.
+        with open(log_file, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            block = min(size, 200_000)  # read at most ~200 KB from the end
+            f.seek(size - block)
+            chunk = f.read().decode("utf-8", errors="ignore")
+        tail = chunk.splitlines()[-lines:]
+        return {"logs": "\n".join(tail)}
     except Exception as e:
         return {"logs": f"Error reading logs: {str(e)}"}
 
@@ -3036,80 +3058,8 @@ async def export_logs(admin_user: User = Depends(require_admin_user)):
         raise HTTPException(status_code=404, detail="Log file empty")
     return FileResponse(log_file, filename="lollms_hub_diagnostic.log")
 
-@router.post("/logs/analyze", name="admin_analyze_logs")
-async def analyze_logs_ai(request: Request, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
-    from app.api.v1.routes.proxy import _resolve_target, _reverse_proxy
-    
-    app_settings: AppSettingsModel = request.app.state.settings
-    # FALLBACK LOGIC: Use selected agent, or default to bootstrapped 'lollms'
-    target_agent = app_settings.admin_agent_name or "lollms"
 
-    log_file = Path("lollms_hub.log")
-    if not log_file.exists():
-        return {"analysis": "No logs available to analyze."}
-
-    with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-        recent_logs = "".join(f.readlines()[-150:]) # Send last 150 lines
-
-    analysis_prompt = (
-        "You are the System Architect for LoLLMs Hub. Review the following application logs. "
-        "Identify actual errors, performance bottlenecks, or critical security issues.\n\n"
-        "IMPORTANT ARCHITECTURAL CONTEXT:\n"
-        "- Redis is OPTIONAL. If logs show it is not connected, treat this as a configuration status, "
-        "NOT a bug or critical error. Only mention it as a suggestion if the user needs rate limiting.\n"
-        "- Focus on backend connectivity to Ollama/vLLM and database integrity.\n\n"
-        f"RECENT LOG DATA:\n{recent_logs}"
-    )
-
-    payload = {
-        "model": target_agent,
-        "messages": [{"role": "user", "content": analysis_prompt}],
-        "stream": False
-    }
-
-    try:
-        real_model, final_msgs = await _resolve_target(db, target_agent, payload["messages"])
-        servers = await server_crud.get_servers_with_model(db, real_model)
-        if not servers: return JSONResponse({"error": "Compute node for agent offline."}, status_code=503)
-
-        resp, _ = await _reverse_proxy(request, "chat", servers, json.dumps({"model": real_model, "messages": final_msgs, "stream": False}).encode(), is_subrequest=True)
-        if hasattr(resp, 'body'):
-            data = json.loads(resp.body.decode())
-            return {"analysis": data.get("message", {}).get("content", "Analysis failed.")}
-    except Exception as e:
-        logger.error(f"AI Log Analysis Failed: {e}")
-        if getattr(request.app.state.settings, "enable_debug_mode", False):
-            trace_exception(e)
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-@router.get("/logs", response_class=HTMLResponse, name="admin_logs")
-async def admin_logs_page(request: Request, admin_user: User = Depends(require_admin_user)):
-    context = get_template_context(request)
-    context["csrf_token"] = await get_csrf_token(request)
-    return templates.TemplateResponse("admin/logs.html", context)
-
-@router.get("/logs/raw", name="admin_get_logs_raw")
-async def get_raw_logs(admin_user: User = Depends(require_admin_user), lines: int = Query(200)):
-    log_file = Path("lollms_hub.log")
-    if not log_file.exists():
-        return {"logs": "Log file not found. Check if file logging is enabled in logging_config.py"}
-    
-    try:
-        with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.readlines()
-            return {"logs": "".join(content[-lines:])}
-    except Exception as e:
-        return {"logs": f"Error reading logs: {str(e)}"}
-
-@router.get("/logs/export", name="admin_export_logs")
-async def export_logs(admin_user: User = Depends(require_admin_user)):
-    from fastapi.responses import FileResponse
-    log_file = Path("lollms_hub.log")
-    if not log_file.exists():
-        raise HTTPException(status_code=404, detail="Log file empty")
-    return FileResponse(log_file, filename="lollms_hub_diagnostic.log")
-
-@router.post("/logs/analyze", name="admin_analyze_logs")
+@router.post("/logs/analyze", name="admin_analyze_logs", dependencies=[Depends(require_csrf_header)])
 async def analyze_logs_ai(request: Request, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     from app.api.v1.routes.proxy import _resolve_target, _reverse_proxy
     
@@ -3229,7 +3179,7 @@ async def delete_analysis(aid: int, db: AsyncSession = Depends(get_db), admin_us
         await db.commit()
     return {"success": True}
 
-@router.post("/system/report", name="admin_generate_system_report")
+@router.post("/system/report", name="admin_generate_system_report", dependencies=[Depends(require_csrf_header)])
 async def generate_system_report(request: Request, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     """Generates a comprehensive AI audit with real-time debug traces."""
     from app.api.v1.routes.proxy import _resolve_target, _reverse_proxy
@@ -3333,7 +3283,7 @@ async def generate_system_report(request: Request, db: AsyncSession = Depends(ge
 
     return StreamingResponse(report_generator(), media_type="application/x-ndjson")
 
-@router.post("/system/eco-report", name="admin_generate_eco_report")
+@router.post("/system/eco-report", name="admin_generate_eco_report", dependencies=[Depends(require_csrf_header)])
 async def generate_eco_report(request: Request, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
     """Generates a comprehensive AI eco-audit of the cluster's current state."""
     from app.api.v1.routes.proxy import _resolve_target, _reverse_proxy
@@ -3460,7 +3410,7 @@ async def get_specific_report(report_id: int, db: AsyncSession = Depends(get_db)
     type_str = "system" if is_system else "eco"
     return {"id": report.id, "report": clean_content, "timestamp": report.timestamp.strftime("%Y-%m-%d %H:%M"), "type": type_str}
 
-@router.post("/system/report/export-pdf", name="admin_export_report_pdf_post")
+@router.post("/system/report/export-pdf", name="admin_export_report_pdf_post", dependencies=[Depends(require_csrf_header)])
 async def export_report_pdf_post(
     request: Request,
     html_content: str = Form(...),
@@ -3515,7 +3465,7 @@ async def export_report_pdf_post(
     )
 
 # Add this new route for prompt enhancement
-@router.post("/enhance-prompt", name="admin_enhance_prompt")
+@router.post("/enhance-prompt", name="admin_enhance_prompt", dependencies=[Depends(require_csrf_header)])
 async def admin_enhance_prompt(
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -3689,7 +3639,7 @@ async def api_memory_add_system(name: str = Form(...), desc: str = Form(""), use
     await db.commit()
     return RedirectResponse(url="/admin/memory-systems", status_code=303)
 
-@router.post("/api/memory/system/toggle_affective", name="api_memory_toggle_affective")
+@router.post("/api/memory/system/toggle_affective", name="api_memory_toggle_affective", dependencies=[Depends(require_csrf_header)])
 async def api_memory_toggle_affective(
     request: Request,
     system_name: str = Form(...),
@@ -3705,7 +3655,7 @@ async def api_memory_toggle_affective(
         return {"success": True, "state": sys.use_affective}
     return JSONResponse({"error": "System not found"}, status_code=404)
 
-@router.post("/api/memory/importance", name="api_memory_update_importance")
+@router.post("/api/memory/importance", name="api_memory_update_importance", dependencies=[Depends(require_csrf_header)])
 async def api_memory_update_importance(
     request: Request,
     m_id: int = Form(...),

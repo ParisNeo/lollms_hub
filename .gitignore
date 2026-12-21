@@ -123,3 +123,6 @@ docs/article
 # Jinja2 template bytecode cache
 .jinja2_cache/
 app/.jinja2_cache/
+
+# Per-install secret key (auto-generated)
+.secret_key

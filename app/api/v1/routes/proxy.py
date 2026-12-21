@@ -296,6 +296,10 @@ async def _send_backend_request(
     Internal function to send a single request to a backend server.
     """
     normalized_url = server.url.rstrip('/')
+    # Guard against path-confusion/SSRF: a '..' segment in `path` could make the
+    # backend URL resolve to a different endpoint than the client requested.
+    if ".." in path.replace("\\", "/").split("/"):
+        raise HTTPException(status_code=400, detail="Invalid proxy path.")
     backend_url = f"{normalized_url}/api/{path}"
 
     request_headers = {}

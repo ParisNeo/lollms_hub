@@ -239,7 +239,16 @@ async def create_initial_admin_user() -> None:
             logger.info("Admin user already exists – skipping creation.")
             return
         logger.info("Admin user not found, creating one.")
-        user_in = UserCreate(username=settings.ADMIN_USER, password=settings.ADMIN_PASSWORD)
+        # Never leave the account with the shipped default password.
+        bootstrap_password = settings.ADMIN_PASSWORD
+        if bootstrap_password == "changeme":
+            bootstrap_password = secrets.token_urlsafe(12)
+            logger.warning("=" * 60)
+            logger.warning("ADMIN_PASSWORD was the default 'changeme'.")
+            logger.warning(f"Generated a random admin password: {bootstrap_password}")
+            logger.warning("Save it now — it is not shown again. Change it in Settings.")
+            logger.warning("=" * 60)
+        user_in = UserCreate(username=settings.ADMIN_USER, password=bootstrap_password)
         try:
             await user_crud.create_user(db, user=user_in, is_admin=True)
             logger.info("Admin user created successfully.")
@@ -429,7 +438,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(SessionMiddleware, secret_key=settings.SECRET_KEY)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=settings.SECRET_KEY,
+    https_only=settings.COOKIE_HTTPS_ONLY,
+    same_site="lax",
+)
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):

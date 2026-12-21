@@ -190,18 +190,20 @@ async def api_push_to_hf(
         api = HfApi()
         # 1. Create/Validate Repo
         api.create_repo(repo_id=repo_id, token=hf_token, repo_type="dataset", exist_ok=True)
-        
+
         # 2. Prepare files in memory
         content_json = json.dumps(ds.content, indent=2).encode("utf-8")
         readme = (ds.dataset_card or f"# {ds.name}\n\n{ds.description}").encode("utf-8")
-        
+
         # 3. Upload
         api.upload_file(path_or_fileobj=content_json, path_in_repo="dataset.json", repo_id=repo_id, token=hf_token)
         api.upload_file(path_or_fileobj=readme, path_in_repo="README.md", repo_id=repo_id, token=hf_token)
-        
+
         return {"success": True, "url": f"https://huggingface.co/datasets/{repo_id}"}
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        # Never echo the HF token back in an error message.
+        safe_msg = str(e).replace(hf_token, "***") if hf_token else str(e)
+        return JSONResponse({"error": safe_msg}, status_code=500)
 
 @router.get("/evaluations", response_class=HTMLResponse, name="admin_evaluations")
 async def admin_evaluations_page(request: Request, db: AsyncSession = Depends(get_db), admin_user: User = Depends(require_admin_user)):
